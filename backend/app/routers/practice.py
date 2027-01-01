@@ -8,7 +8,7 @@ import logging
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, File, Form, Request, Response, UploadFile
+from fastapi import APIRouter, BackgroundTasks, File, Form, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -25,12 +25,13 @@ from app.routers import family
 from app.schemas.practice import PracticeAttemptResponse
 from app.services import local_grading, practice_service, storage_service
 from app.services.misconception_library import parse_grade
-from app.uploads import MAX_IMAGE_BYTES, is_jpeg_or_png, read_audio, read_image
+from app.uploads import MAX_IMAGE_BYTES, image_media_type, is_jpeg_or_png, read_audio, read_image
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Guided Practice"])
 
-_ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/png", "image/jpg"}
+_ALLOWED_SCAN_CONTENT_TYPES = {"image/jpeg", "image/png", "image/jpg"}
+_ALLOWED_ATTEMPT_IMAGE_TYPES = _ALLOWED_SCAN_CONTENT_TYPES | {"image/webp"}
 _ALLOWED_AUDIO_CONTENT_TYPES = {"audio/webm", "audio/ogg", "audio/mp4", "audio/wav", "audio/mpeg"}
 
 
@@ -45,9 +46,9 @@ async def _read_attempt_media(
     if image is not None and audio is not None:
         raise ACIError("AMBIGUOUS_INPUT", "Provide either an image or audio, not both", 400)
     if image is not None:
-        if image.content_type not in _ALLOWED_CONTENT_TYPES:
-            raise ACIError("INVALID_IMAGE_TYPE", "Only JPEG and PNG images are accepted", 400)
-        return await read_image(image), None
+        if image.content_type not in _ALLOWED_ATTEMPT_IMAGE_TYPES:
+            raise ACIError("INVALID_IMAGE_TYPE", "Only JPEG, PNG, and WebP images are accepted", 400)
+        return await read_image(image, allow_webp=True), None
     if audio is not None:
         if audio.content_type not in _ALLOWED_AUDIO_CONTENT_TYPES:
             raise ACIError("INVALID_AUDIO_TYPE", "Unsupported audio format", 400)
@@ -102,7 +103,7 @@ async def _persist_attempt(
     return attempt
 
 
-async def _run_attempt_background(attempt_id: uuid.UUID):
+async def _run_attempt_background(attempt_id: uuid.UUID, image_bytes: bytes | None = None):
     from app.database import _get_session_factory
     factory = _get_session_factory()
     async with factory() as db:
@@ -110,7 +111,7 @@ async def _run_attempt_background(attempt_id: uuid.UUID):
             if demo.enabled(get_settings()):  # DEMO
                 attempt = await demo.grade_attempt(attempt_id, db)  # DEMO
             else:
-                attempt = await practice_service.process_attempt(attempt_id, db)
+                attempt = await practice_service.process_attempt(attempt_id, db, image_bytes=image_bytes)
             # Bound the raw attempt history. Best-effort: a pruning failure must not fail a graded attempt.
             try:
                 await practice_service.prune_old_attempts_with_summary(
@@ -128,13 +129,57 @@ async def _run_attempt_background(attempt_id: uuid.UUID):
                     await db.commit()
             except Exception:
                 logger.exception("Also failed to mark attempt %s as failed", attempt_id)
+        finally:
+            from app.services import attempt_events
+
+            attempt_events.notify(attempt_id)
+
+
+def _attempt_has_mark(attempt: PracticeAttempt) -> bool:
+    return any(isinstance(s, dict) and s.get("mark") for s in (attempt.recognized_steps or []))
+
+
+def _attempt_wait_done(attempt: PracticeAttempt, wait_mark: bool) -> bool:
+    if attempt.status == "processing":
+        return False
+    if not wait_mark:
+        return True
+    if attempt.error_step_index is None or attempt.validation_reason_code == "no_new_work_since_last_capture":
+        return True
+    if (attempt.latency_ms_breakdown or {}).get("mark_done"):
+        return True
+    return _attempt_has_mark(attempt)
 
 
 @router.get("/practice-attempts/{attempt_id}", response_model=PracticeAttemptResponse)
-async def get_attempt(attempt_id: uuid.UUID, db: DB, p: AttemptAny):
+async def get_attempt(
+    attempt_id: uuid.UUID,
+    db: DB,
+    p: AttemptAny,
+    wait: int = Query(0, ge=0, le=20),
+    wait_mark: bool = Query(False),
+):
+    import time
+
+    from app.services import attempt_events
+
     attempt = await db.get(PracticeAttempt, attempt_id)
     if not attempt:
         raise ACIError("ATTEMPT_NOT_FOUND", "Practice attempt not found", 404)
+    if wait > 0 and not _attempt_wait_done(attempt, wait_mark):
+        deadline = time.monotonic() + float(wait)
+        while not _attempt_wait_done(attempt, wait_mark):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            # Release the DB transaction while sleeping so no connection is held idle and cross-worker
+            # updates on Postgres/SQLite are visible on the next read.
+            await db.rollback()
+            await attempt_events.wait_for_change(attempt_id, min(0.5, remaining))
+            db.expire_all()
+            attempt = await db.get(PracticeAttempt, attempt_id)
+            if not attempt:
+                raise ACIError("ATTEMPT_NOT_FOUND", "Practice attempt not found", 404)
     return PracticeAttemptResponse.from_orm(attempt)
 
 
@@ -152,7 +197,7 @@ async def attempt_photo(attempt_id: uuid.UUID, db: DB, p: AttemptAny):
     except Exception as exc:
         logger.info("photo for attempt %s could not be read: %s", attempt_id, exc)
         raise ACIError("PHOTO_NOT_FOUND", "That photo is no longer kept.", 404) from exc
-    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+    return Response(content=data, media_type=image_media_type(data), headers={"Cache-Control": "private, no-store"})
 
 
 async def _grade_of(db, attempt) -> int | None:
@@ -187,12 +232,14 @@ async def skip_explanation(attempt_id: uuid.UUID, db: DB, p: AttemptAny):
         await db.commit()  # DEMO
         await db.refresh(attempt)  # DEMO
         return PracticeAttemptResponse.from_orm(attempt)  # DEMO
+    from app import llm_client
+
     validation = {"validation_status": attempt.validation_status, "misconception_code": attempt.misconception_code}
     hint_text, effective_level = await practice_service.generate_safe_hint(
         question, 1, validation, grade=await _grade_of(db, attempt),
         ollama_base_url=settings.ollama_base_url,
         ollama_model=settings.ollama_brain_model,
-        openai_api_key=settings.openai_api_key or "",
+        openai_api_key=llm_client.effective_chat_api_key(settings),
         local_enabled=settings.practice_local_llm_enabled,
     )
     attempt.hint_text = hint_text
@@ -236,7 +283,7 @@ async def scan_homework_page(
     station = await _resolve_station(db, station_id)
     question = await _active_question(db, station)
     # Raw bytes avoid multipart spooling a large notebook photo to a temporary file.
-    if request.headers.get("content-type") not in _ALLOWED_CONTENT_TYPES:
+    if request.headers.get("content-type") not in _ALLOWED_SCAN_CONTENT_TYPES:
         raise ACIError("INVALID_IMAGE_TYPE", "Only JPEG and PNG images are accepted", 400)
     data = bytearray()
     async for chunk in request.stream():
@@ -359,8 +406,11 @@ async def create_station_attempt(
     )
 
     station.last_capture_at = datetime.now(timezone.utc)
-    attempt.latency_ms_breakdown = {"fresh": fresh == "1"}   # the page changed / the child asked to check: a new reply, not a re-look
+    meta = {"fresh": fresh == "1"}   # the page changed / the child asked to check: a new reply, not a re-look
+    if image_bytes is not None:
+        meta["upload_bytes"] = len(image_bytes)
+    attempt.latency_ms_breakdown = meta
     await db.commit()
 
-    background_tasks.add_task(_run_attempt_background, attempt.id)
+    background_tasks.add_task(_run_attempt_background, attempt.id, image_bytes)
     return PracticeAttemptResponse.from_orm(attempt)

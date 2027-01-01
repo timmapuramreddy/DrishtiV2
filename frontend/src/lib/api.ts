@@ -130,6 +130,7 @@ export interface Attempt {
   counter_question: string | null;
   explanation_outcome: string | null;
   hint_text: string | null;
+  latency_ms_breakdown?: { mark_done?: boolean; [k: string]: unknown } | null;
 }
 
 export interface Progress {
@@ -210,14 +211,21 @@ export const nextQuestion = (stationId: string) =>
   request<Progress>("station", `/practice-stations/${stationId}/next`, { method: "POST" });
 
 /** `fresh`: the page changed or the child asked to check, so this is a new reply, even if the words match the last one ("I don't know" again). */
-export function uploadAttempt(stationId: string, jpeg: Blob, fresh = false): Promise<Attempt> {
+export function uploadAttempt(stationId: string, image: Blob, fresh = false): Promise<Attempt> {
   const form = new FormData();
-  form.append("image", jpeg, "page.jpg");
+  const filename = image.type === "image/webp" ? "page.webp" : "page.jpg";
+  form.append("image", image, filename);
   form.append("fresh", fresh ? "1" : "0");
   return request<Attempt>("station", `/practice-stations/${stationId}/attempts`, { method: "POST", body: form });
 }
 
-export const getAttempt = (id: string) => request<Attempt>("station", `/practice-attempts/${id}`);
+export function getAttempt(id: string, opts?: { wait?: number; waitMark?: boolean }): Promise<Attempt> {
+  const qs = new URLSearchParams();
+  if (opts?.wait && opts.wait > 0) qs.set("wait", String(Math.min(20, Math.round(opts.wait))));
+  if (opts?.waitMark) qs.set("wait_mark", "true");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return request<Attempt>("station", `/practice-attempts/${id}${suffix}`);
+}
 
 /** The photo as it was graded, as a blob URL (caller revokes it). The marks on a step are positions on THIS picture. */
 export async function attemptPhotoUrl(id: string): Promise<string> {
